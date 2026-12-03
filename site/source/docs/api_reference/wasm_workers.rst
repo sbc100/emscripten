@@ -73,17 +73,18 @@ Pthreads API in Emscripten seeks to carefully emulate compatibility and the
 features that the native Pthreads platforms already provide. This helps porting
 large C/C++ codebases over to WebAssembly.
 
-Wasm Workers API on the other hand seeks to provide a "direct mapping" to the
-web multithreading primitives as they exist on the web, and call it a day. If an
-application is only developed to target WebAssembly, and portability is not a
-concern, then using Wasm Workers can provide great benefits in the form of
-simpler compiled output, less complexity, smaller code size and possibly better
-performance.
+Wasm Workers API, on the other hand, seeks to provide a direct mapping to the
+web multithreading primitives as they exist on the web. If an application only
+targets WebAssembly and portability is not a concern, using Wasm Workers offers
+smaller minimal code size, fewer runtime globals and static data, and explicit
+caller-controlled stack and TLS allocation.
 
-However this benefit might not be an obvious win. The Pthreads API was designed
-to be useful from the synchronous C/C++ language, whereas Web Workers are
-designed to be useful from asynchronous JavaScript. WebAssembly C/C++ programs
-can find themselves somewhere in the middle.
+However, the performance and overhead trade-offs are nuanced. The Pthreads API
+was designed for synchronous C/C++ code, whereas Web Workers are designed for
+asynchronous JavaScript, and Emscripten's Pthreads runtime includes several
+optimizations (such as Worker pooling, C-side proxying queues with coalesced
+wakeups, and waiter-checked mutex unlocks) that often match or outperform Wasm
+Workers in practice.
 
 Pthreads and Wasm Workers share several similarities:
 
@@ -134,7 +135,8 @@ proxying directive in JS libraries.
 Wasm Workers on the other hand do not provide a built-in JS function proxying
 facility. Invoking a function on another Wasm Worker or parent thread can be
 done explicitly via the ``emscripten_wasm_worker_post_function_*()`` API, which
-can only target direct children or the parent thread.
+issues one JS ``postMessage()`` per call (with JS allocation overhead) and can
+only target direct children or the parent thread.
 
 If you need to synchronously wait for the posted function to finish from within
 a Worker, use one of the ``emscripten_lock_*``, ``emscripten_semaphore_*``, or
@@ -147,7 +149,7 @@ Pthreads have cancellation points
 At the expense of performance and code size, pthreads implement a notion of
 **POSIX cancellation points** (``pthread_cancel()``, ``pthread_testcancel()``).
 
-Wasm Workers are more lightweight and performant by not enabling that concept.
+Wasm Workers are lighter weight by omitting that concept.
 
 Pthreads may start up synchronously - Wasm Workers always start asynchronously
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -157,11 +159,22 @@ asynchronous operation. In order to support synchronous pthread startup (for
 applications that need it) and to improve thread startup performance, pthreads
 are hosted in a cached Emscripten runtime managed Worker pool.
 
-Wasm Workers omit this concept, and as result Wasm Workers will always start up
-asynchronously. If you need to detect when a Wasm Worker has started up, post a
-ping-pong function and reply pair manually between the Worker and its creator.
-If you need to spin up new threads quickly, consider managing a pool of Wasm
-Workers yourself.
+With the default ``-sPTHREAD_POOL_SIZE=0``, module startup latency is
+comparable to Wasm Workers (~37--38 ms vs ~34 ms single-threaded in Node
+v24.19.0), and exited pthread Workers return to ``PThread.unusedWorkers`` for
+fast reuse (~0.06--0.23 ms per sequential ``pthread_create()``/``join()``).
+Pre-populating the pool with ``-sPTHREAD_POOL_SIZE=N`` shifts Worker creation
+to startup (e.g. ~96 ms in Node for 4 Workers) so even the first
+``pthread_create()`` starts rapidly (~1--4 ms vs ~40--50 ms cold Worker
+creation).
+
+Wasm Workers omit built-in pooling, and as a result Wasm Workers always start up
+asynchronously and recreating a Worker pays cold startup cost (~34--36 ms in
+Node). If you need to detect when a Wasm Worker has started up, post a ping-pong
+function and reply pair manually between the Worker and its creator. If you need
+to dispatch work frequently without Worker creation latency, keep persistent
+Wasm Workers alive (or manage a pool yourself) and pass messages to them
+(~26--35 us/op in Node).
 
 Pthread topology is flat - Wasm Workers are hierarchical
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -242,8 +255,9 @@ Pthreads have a per-thread incoming proxy message queue, Wasm Workers do not
 
 In order to enable flexible synchronous execution of code on other threads, and
 to implement support APIs for example for MEMFS filesystem and Offscreen
-Framebuffer (WebGL emulated from a Worker) features, main browser thread and
-each pthread have a system-backed "proxy message queue" to receive messages.
+Framebuffer (WebGL emulated from a Worker) features, the main browser thread and
+each pthread have an intrusive per-thread mailbox in ``struct pthread`` (no
+separate heap allocation per thread).
 
 This enables user code to use the :ref:`proxying-h` API (``em_proxying_queue``,
 ``emscripten_proxy_async()``, ``emscripten_proxy_sync()``) as well as API
@@ -252,16 +266,25 @@ functions such as ``emscripten_sync_run_in_main_runtime_thread()``,
 ``emscripten_dispatch_to_thread()`` from ``emscripten/threading.h`` to perform
 proxied calls.
 
-Wasm Workers do not provide this functionality. If needed, such messaging should
-be implemented manually by users via regular multithreaded synchronized
-programming techniques (mutexes, futexes, semaphores, etc.)
+Wasm Workers do not provide a C proxying queue; task queues on pthreads batch
+work in C linear memory and coalesce ``Atomics.notify`` / ``postMessage``
+wakeups, whereas Wasm Workers' ``emscripten_wasm_worker_post_function_*()``
+sends one JS ``postMessage()`` per call. In Node v24.19.0 benchmarks,
+``emscripten_proxy_async()`` achieved ~31--45 us round-trip latency (vs
+~58--66 us for ``emscripten_wasm_worker_post_function_*()``) and ~0.16--0.31
+us/msg on 10k-message bursts (roughly an order of magnitude faster than
+~2.3--3.8 us/msg for ``post_function_*()``). Raw shared-memory synchronization
+(2-thread condvar, semaphore, or futex ping-pong) runs at the same speed in
+both APIs (~17--29 us, dominated by ``Atomics.wait``/``notify``).
 
 Pthreads synchronize wallclock times
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Another portability aiding emulation feature that Pthreads provide is that the
 time values returned by ``emscripten_get_now()`` are synchronized to a common
-time base across all threads.
+time base across all threads by adding a per-thread cached
+``performance.timeOrigin`` to ``performance.now()`` (which adds negligible
+overhead, ~7 ns in Node: ~70 ns vs ~63 ns for ``emscripten_performance_now()``).
 
 Wasm Workers omit this synchronization (both ``emscripten_get_now()`` and
 ``emscripten_performance_now()`` return the calling thread's
@@ -298,6 +321,15 @@ Pthreads also offer a programming guard against a programming error that one
 thread would not release a lock that is owned by another thread.
 ``emscripten_lock_*`` API does not track lock ownership.
 
+In addition, ``pthread_mutex_unlock()`` only calls futex wake when waiters are
+present, whereas ``emscripten_lock_release()`` unconditionally calls
+``emscripten_atomic_notify()``. In Node v24.19.0 microbenchmarks, uncontended
+``pthread_mutex_lock()``/``unlock()`` (~7.7 ns) and
+``pthread_spin_lock()``/``unlock()`` (~5.0 ns) are roughly twice as fast as
+``emscripten_lock_waitinf_acquire()``/``release()`` (~15--16 ns) and
+``emscripten_lock_busyspin_waitinf_acquire()``/``release()`` (~13 ns). Under
+contention, both rely on ``Atomics.wait``/``notify`` and perform equivalently.
+
 Note also that on the main browser/Node thread (where ``Atomics.wait`` is not
 supported), ``emscripten_futex_wait()`` busy-spins under both Pthreads and Wasm
 Workers. Avoid holding an ``emscripten_lock`` across a main-thread futex wait
@@ -306,21 +338,72 @@ or spin-poll loop.
 Memory requirements
 ^^^^^^^^^^^^^^^^^^^
 
-Pthreads have a fixed dependency to dynamic memory allocation, and perform calls
-to ``malloc`` and ``free`` to allocate thread specific data, stacks and TLS
-slots.
+Both ``-pthread`` and ``-sWASM_WORKERS`` currently fail to link with
+``-sMALLOC=none``: the Wasm Workers startup code unconditionally calls
+``emscripten_get_sbrk_ptr()`` to reserve main-thread TLS via ``sbrk``, and
+Pthreads TLS initialization references ``emscripten_builtin_memalign()`` in
+``_emscripten_tls_init()``. However, with the default allocator (``dlmalloc``),
+a Wasm Workers build that uses ``emscripten_create_wasm_worker()`` instead of
+``emscripten_malloc_wasm_worker()`` dead-code eliminates ``malloc``/``free``
+entirely.
 
-With the exception of the helper function ``emscripten_malloc_wasm_worker()``,
-Wasm Workers are not dependent on a dynamic memory allocator. Memory allocation
-needs are met by the caller at Worker creation time, and can be statically
-placed if desired.
+Key static and dynamic linear memory costs (wasm32):
+
+- **Static overhead and main-thread startup:** Minimal Wasm Workers builds add
+  2 Wasm globals (``__stack_pointer``, ``__self_id``) and ~23 B of static
+  ``.data``/``.bss``, and advance ``*sbrk_ptr`` at startup by
+  ``ROUND_UP(__builtin_wasm_tls_size(), max_align_t)`` (at least 16 B). Minimal
+  Pthreads builds add 10 Wasm globals and ~1.6 KB of static ``.data``/``.bss``
+  (including ``__main_pthread`` at 152 B and allocator/TSD state), and perform
+  **0** dynamic allocations at main-thread startup because main-thread TLS is
+  static in ``.tdata`` and the thread mailbox is embedded in
+  ``__main_pthread``.
+- **Per-worker linear memory:** With ``emscripten_create_wasm_worker()``, a Wasm
+  Worker uses a caller-provided ``stack + TLS`` buffer (e.g. 4 KB total in
+  static storage with zero ``malloc`` calls), or ``stackSize + TLS`` allocated
+  by ``emscripten_malloc_wasm_worker()``. Note that memory allocated by
+  ``emscripten_malloc_wasm_worker()`` is never freed, even after
+  ``emscripten_terminate_wasm_worker()``. Pthreads performs a single
+  ``malloc`` per ``pthread_create()`` (freed on ``pthread_join()`` or detached
+  thread exit) covering ``struct pthread`` (152 B), TLS, optional TSD slots,
+  stack (64 KB default via ``-sDEFAULT_PTHREAD_STACK_SIZE``), and a
+  zero-initialized guard region (8 KB default, removable via
+  ``pthread_attr_setguardsize(&attr, 0)`` since Wasm has no page protection).
+  With a 4 KB stack and 0 B guard, a pthread block is ~4.8 KB (vs ~74.4 KB with
+  default 64 KB stack + 8 KB guard).
+- **Hidden TSD and proxying queues (Pthreads):** When ``pthread_key_create()``
+  is linked (note that synchronous JS proxying currently pulls it in), each
+  pthread allocates 512 B for TSD slots plus ~1 KB of static TSD arrays. User
+  ``em_proxying_queue`` instances allocate ~1.6 KB on demand only when
+  ``emscripten_proxy_*`` APIs are used.
+
+Keep in mind that each live or pooled JS ``Worker`` also carries its own JS
+engine context/heap and ``WebAssembly.Instance`` outside linear memory, which
+usually outweighs a few KB of linear-memory difference.
 
 Generated code size
 ^^^^^^^^^^^^^^^^^^^
 
-The disk size overhead from pthreads is on the order of a few hundred KBs. Wasm
-Workers runtime on the other hand is optimized for tiny deployments, just a few
-hundred bytes on disk.
+Measured on wasm32 with ``-Oz --closure=1`` (relative to a ~3.05 KB
+single-threaded empty ``main()``: 3,003 B JS + 48 B Wasm, ~1.55 KB gzipped):
+
+- **Wasm Workers** (``-sWASM_WORKERS``): Adds ~1.7 KB for an empty ``main()``
+  (~4.7 KB total, ~2.35 KB gz) and ~3.0 KB when spawning a worker with
+  ``emscripten_create_wasm_worker()`` (~6.05 KB total: 4.9 KB JS + 1.1 KB Wasm,
+  ~3.0 KB gz). Calling ``emscripten_malloc_wasm_worker()`` pulls in the
+  allocator (~7.7 KB total with ``-sMALLOC=emmalloc``, or ~12.5 KB with default
+  ``dlmalloc``). Under ``-sMINIMAL_RUNTIME=2``, a minimal Wasm Workers build is
+  ~1.9 KB total (~1.3 KB gz), or ~3.1--4.1 KB when spawning a worker.
+- **Pthreads** (``-pthread``): Adds ~14.5 KB with ``-sMALLOC=emmalloc``
+  (~17.5 KB total: 6.4 KB JS + 11.2 KB Wasm, ~8.7 KB gz) or ~21.1 KB with
+  default ``dlmalloc`` (~24.1 KB total: 6.4 KB JS + 17.8 KB Wasm, ~11.2 KB gz).
+  Spawning a no-op pthread totals ~19.8 KB (``emmalloc``) or ~26.4 KB
+  (``dlmalloc``), and ~16.3 KB under ``-sMINIMAL_RUNTIME=2 -sMALLOC=emmalloc``
+  (~14.1 KB for empty ``main()``).
+
+Switching ``-pthread`` from ``dlmalloc`` to ``-sMALLOC=emmalloc`` saves ~6.6 KB
+of Wasm. Overall, minimal ``-pthread`` builds add roughly **13--20 KB**
+(~6--9 KB gzipped) over static Wasm Workers, rather than hundreds of kilobytes.
 
 API Differences
 ^^^^^^^^^^^^^^^
@@ -341,7 +424,7 @@ Workers, refer to the following table.
      - Worker cannot terminate itself, parent thread terminates by calling
        ``emscripten_terminate_wasm_worker(worker)``
    * - Thread stack
-     - Specify in ``pthread_attr_t`` structure.
+     - Specify in ``pthread_attr_t`` structure (default 64 KB + 8 KB guard).
      - Manage thread stack + TLS area explicitly with
        ``emscripten_create_wasm_worker()``, or automatically allocate stack+TLS
        area with ``emscripten_malloc_wasm_worker()`` API.
