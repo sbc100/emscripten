@@ -35,6 +35,11 @@
 #define EM_THREAD_STATUS_FINISHED   6
 #define EM_THREAD_STATUS_NUMFIELDS  7
 
+// Internal states for emscripten_lock_t.
+#define EM_LOCK_UNLOCKED  0
+#define EM_LOCK_LOCKED    1
+#define EM_LOCK_CONTENDED 2
+
 typedef struct thread_profiler_block {
   // One of THREAD_STATUS_*
   _Atomic int threadStatus;
